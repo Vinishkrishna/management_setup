@@ -1,10 +1,15 @@
 from flask import Flask, render_template, request, jsonify
-import pandas as pd
 import requests
+import csv
 from io import StringIO
 import os
 
-app = Flask(__name__, template_folder='../templates', static_folder='../static')
+# Get the directory of this file and construct absolute paths
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMPLATE_DIR = os.path.join(BASE_DIR, 'templates')
+STATIC_DIR = os.path.join(BASE_DIR, 'static')
+
+app = Flask(__name__, template_folder=TEMPLATE_DIR, static_folder=STATIC_DIR)
 
 # Employee data
 employees = {
@@ -40,28 +45,61 @@ parts = {
     "Bracket-X": {"name": "370047A500"},
 }
 
-# GitHub raw URL for CSV data - UPDATE THIS WITH YOUR ACTUAL GITHUB RAW URL
+# GitHub raw URL for CSV data
 GITHUB_CSV_URL = "https://raw.githubusercontent.com/Vinishkrishna/management/main/wp_data.csv"
 
+# Fallback WP data (no pandas needed)
+FALLBACK_WP_DATA = {
+    "header": ["parts", "prefit", "CCA", "PAA", "Paint_Booth", "Autoclave"],
+    "data": {
+        "Piston-101": {"prefit": 480, "CCA": 420, "PAA": 410, "Paint_Booth": 400, "Autoclave": 360},
+        "Gear-205": {"prefit": 520, "CCA": 610, "PAA": 465, "Paint_Booth": 412, "Autoclave": 670},
+        "Shaft-301": {"prefit": 475, "CCA": 420, "PAA": 370, "Paint_Booth": 400, "Autoclave": 513},
+        "Bracket-X": {"prefit": 560, "CCA": 515, "PAA": 464, "Paint_Booth": 700, "Autoclave": 438},
+    }
+}
+
+_wp_data_cache = None
+
 def fetch_wp_data():
-    """Fetch CSV data from GitHub"""
+    """Fetch CSV data from GitHub and parse without pandas"""
     try:
-        response = requests.get(GITHUB_CSV_URL)
+        response = requests.get(GITHUB_CSV_URL, timeout=15)
         response.raise_for_status()
-        csv_data = StringIO(response.text)
-        return pd.read_csv(csv_data)
+        
+        reader = csv.DictReader(StringIO(response.text))
+        header = reader.fieldnames
+        if not header:
+            print("Warning: Empty CSV header, using fallback data")
+            return FALLBACK_WP_DATA
+            
+        data = {}
+        
+        for row in reader:
+            part_id = row.get(header[0], "")
+            if not part_id:
+                continue
+            data[part_id] = {}
+            for col in header[1:]:
+                try:
+                    data[part_id][col] = float(row.get(col, 0))
+                except (ValueError, KeyError, TypeError):
+                    data[part_id][col] = 0
+        
+        if not data:
+            print("Warning: No data parsed from CSV, using fallback data")
+            return FALLBACK_WP_DATA
+            
+        return {"header": header, "data": data}
+    except requests.exceptions.Timeout:
+        print("Timeout fetching CSV from GitHub, using fallback data")
+        return FALLBACK_WP_DATA
+    except requests.exceptions.RequestException as e:
+        print(f"Request error fetching CSV from GitHub: {e}")
+        return FALLBACK_WP_DATA
     except Exception as e:
         print(f"Error fetching CSV from GitHub: {e}")
-        # Fallback data
-        fallback_data = """parts,prefit,CCA,PAA,Paint_Booth,Autoclave
-Piston-101,480,420,410,400,360
-Gear-205,520,610,465,412,670
-Shaft-301,475,420,370,400,513
-Bracket-X,560,515,464,700,438"""
-        return pd.read_csv(StringIO(fallback_data))
-
-# Global cache for wp_data
-_wp_data_cache = None
+        return FALLBACK_WP_DATA
 
 def get_wp_data():
     global _wp_data_cache
@@ -69,13 +107,26 @@ def get_wp_data():
         _wp_data_cache = fetch_wp_data()
     return _wp_data_cache
 
+def get_time_for_part(part_id, area):
+    """Get time per unit for a part and work area"""
+    wp_data = get_wp_data()
+    try:
+        return wp_data["data"].get(part_id, {}).get(area, 0)
+    except:
+        return 0
+
 attendance = {}  # key: "date_shift" value: {emp_id: bool}
 
 @app.route("/")
 def index():
-    wp_data = get_wp_data()
-    header = wp_data.columns.tolist()
-    return render_template("index.html", employees=employees, parts=parts, header=header[1:])
+    try:
+        wp_data = get_wp_data()
+        header = wp_data["header"][1:]  # Skip 'parts' column
+        return render_template("index.html", employees=employees, parts=parts, header=header)
+    except Exception as e:
+        print(f"Error in index route: {e}")
+        # Use fallback header if everything fails
+        return render_template("index.html", employees=employees, parts=parts, header=["prefit", "CCA", "PAA", "Paint_Booth", "Autoclave"])
 
 @app.route("/mark_attendance", methods=["POST"])
 def mark_attendance():
@@ -90,9 +141,6 @@ def mark_attendance():
 
 @app.route("/plan_production", methods=["POST"])
 def plan_production():
-    wp_data = get_wp_data()
-    header = wp_data.columns.tolist()
-    
     data = request.get_json()
     selected_parts = data["parts"]
     date = data['date']
@@ -110,16 +158,16 @@ def plan_production():
         part_id = item["part_id"]
         qty = int(item["quantity"])
         area = item["work_area"]
-        time_per_unit_min = wp_data.loc[wp_data[header[0]] == part_id, area].values
+        time_per_unit = get_time_for_part(part_id, area)
         part = parts[part_id]
-        total_minutes = time_per_unit_min[0] * qty if len(time_per_unit_min) > 0 else 0
+        total_minutes = time_per_unit * qty
         total_tasks.append({
             "part_name": part["name"],
             "part_id": part_id,
             "quantity": qty,
             "work_area": area,
             "total_minutes": total_minutes,
-            "time_per_unit": time_per_unit_min[0] if len(time_per_unit_min) > 0 else 0
+            "time_per_unit": time_per_unit
         })
 
     assignments = []
@@ -132,6 +180,7 @@ def plan_production():
         support_operator = None
         last_best_efficiency = -float('inf')
         last_support_efficiency = float('inf')
+        
         for emp_assign in assignment_employees[:]:
             skills = [s.strip() for s in emp_assign["trained_skills"].split(",")]
             if task['work_area'] in skills and emp_assign["efficiency"] > last_best_efficiency:
@@ -165,6 +214,21 @@ def plan_production():
 
     return jsonify({"assignments": assignments, "present_count": len(present_employees)})
 
-# Vercel serverless handler
+# Health check endpoint
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok"})
+
+# Error handlers
+@app.errorhandler(500)
+def internal_error(error):
+    return jsonify({"error": "Internal server error", "message": str(error)}), 500
+
+@app.errorhandler(404)
+def not_found(error):
+    return jsonify({"error": "Not found"}), 404
+
+# Vercel serverless handler - expose app for WSGI
+# The app variable is used by Vercel
 if __name__ == "__main__":
     app.run(debug=True)
